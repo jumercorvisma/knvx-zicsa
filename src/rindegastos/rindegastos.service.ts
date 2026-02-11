@@ -1,9 +1,12 @@
 import { Injectable, Inject, forwardRef } from '@nestjs/common';
 import axios, { AxiosRequestConfig } from 'axios';
-
+import { devolucionEntry } from 'src/konvex/devolucion.interface';
+import { pagoEfectuadoEntry } from 'src/konvex/pagoEfectuado.interface';
+import { facturaProveedores } from 'src/konvex/facturaProveedor.interface';
 import { KonvexService } from 'src/konvex/konvex.service';
 import { CreateExpense } from './entities/gasto.entity';
 import { ExpenseReport } from './entities/rindegasto.entity';
+
 
 @Injectable()
 export class RindegastosService {
@@ -12,120 +15,625 @@ export class RindegastosService {
     @Inject(forwardRef(() => KonvexService)) private readonly konvexService: KonvexService,
   ) {}
 
-//Esta función es la principal, pues consulta los informes, gastos (con las dos funciones creadas para eso) 
-// y hace el arreglo para enviarlos como entradas diarías (asientos contables) a SAP
+//Esta es la función principal que decide como se contabiliza a SAP en base al tipo de informe, según el campo "Tipo de Interpretación"
+//si el tipo de interpretación es FxR entonces pasaría a la función entregaRendir, si es CC pasa a CajaChica
   async arrangeEntries(dateSince: Date, reportId: string) {
+    
+    //Definimos los arreglos con sus interfaces
+
+ 
+    let informesConsultados: ExpenseReport[] = await this.findAll(dateSince, reportId);
+
+    var report = informesConsultados;
+
+    var reportType = report['ExtraFields'].find(field => field.Name === "Tipo de Interpretación")?.Code;
+
+    //Revisar la interpretación del informe para saber que enviar
+
+
+            if (reportType == "FxR"){
+
+              await this.entregaRendir(dateSince, reportId)
+
+            }
+
+  
+            if (reportType == "CC"){
+
+              await this.cajaChica(dateSince,reportId)
+
+            }
+
+         return 'Sincronización finalizada' ;
+       
+}
+
+
+   
+  
+
+
+async cajaChica(dateSince: Date, reportId: string){
     try{
 
 
-    let journalEntryLines: {AccountCode?: string; Debit: string; Credit: string; LineMemo: string, FCCurrency?: string, FCCredit?: string, FCDebit?: string, ProjectCode?: string, ShortName?: string, CostingCode?: string}[] = [];
-    journalEntryLines = [];
-    
     let informesConsultados: ExpenseReport[] = await this.findAll(dateSince, reportId)
     var report = informesConsultados;
-    var employeReport = informesConsultados['EmployeeIdentification'];
-    var expenses = await this.findExpenses(dateSince, report['Id']); // Obtener las líneas de gasto por ID del informe
-    var reportType = report['ExtraFields'].find(field => field.Name === "Tipo de rendición")?.Code;
-    var folio = report['ReportNumber'];
-    var configCont = report['ExtraFields'].find(field => field.Name === "Contabilizar documentos")?.Code;
-    var ReportProjectCode = report['ExtraFields'].find(field => field.Name === "Área")?.Code;
-    var comentarioAsientos = "FXR " + report['ReportNumber'] + " " + report['EmployeeName'] + " " + report['ExtraFields'].find(field => field.Name === "Área")?.Code;
 
-    //Si el tipo de rendición es caja chica entonces el crédito se irá a la cuenta de Caja Chica
+    //En la función de CajaChica se contabilizan facturas y pagos efectuados según el grupo de la categoría del gasto:
 
-    if (String(reportType) == 'CCH'){
-      
-      journalEntryLines.push( { AccountCode: '10.101.001', Debit: "0", Credit: report['ReportTotalApproved'].toString() , LineMemo: "FXR " +report['ReportNumber'] + " " + report['EmployeeName'] + " Proyecto-"+ report['ExtraFields'].find(field => field.Name === "Área")?.Value, ProjectCode: report['ExtraFields'].find(field => field.Name === "Área")?.Code});
+    //Iteramos los gastos del informe, ya que según el grupo de la categoría del gasto hay una estructura de la factura que se envía a SAP,
+    //es decir, si es un Documento sustentado (Doc. Sustentados) se envía una factura 
+    //si es un Documento no sustentado (Doc. NO Sustentado) se envía un pago Efectuado
     
-    };
-
-    //Si el tipo de rendición es Fondo fijo entonces el crédito se irá a la cuenta del empleado
-
-    if (String(reportType) == 'FF'){
-
-      journalEntryLines.push( { ShortName: employeReport, Debit: "0", Credit: report['ReportTotalApproved'].toString() , LineMemo: "FXR " +report['ReportNumber'] + " " + report['EmployeeName'] + " Proyecto-"+ report['ExtraFields'].find(field => field.Name === "Área")?.Code, ProjectCode: report['ExtraFields'].find(field => field.Name === "Área")?.Code});
-
-    };
-
-    
-    //Iteramos los gastos del informe para crear las lineas de débito
+    var expenses = await this.findExpenses(dateSince, report['Id']);
 
     for (var expense of expenses['Expenses']) {
-            console.log(expense)
-
+          
             await new Promise(resolve => setTimeout(resolve, 20000))
 
-            //Busca el tipo de documento asociado al gasto, ya que si es factura o boleta de honorario tiene que crear otros asientos apartes para eso
+            //Busca la categoría del gasto para obtener el grupo
+            //con el grupo se decide la forma en como se creará el asiento en SAP
 
-            var tipoDoc = await expense.ExtraFields.find(field => field.Name === "Tipo de documento")?.Code
-            console.log("tipo de documento es " + tipoDoc)
-            console.log("el tipo del tipo de doc es" + typeof(tipoDoc))
+            var groupCategory = await expense.CategoryGroup;
+            console.log("El grupo es " + groupCategory)
 
-            //Si el tipo de documento no es una boleta de honorarios o una factura entonces el asiento se irá a la cuenta contable especificada en la categoría del gasto (expense.categoryCode)
+            //Si el grupo de la categoría es documento sustenado, entonces creamos en SAP un "factura de proveedores" 
 
-            if (String(tipoDoc) !== "33" && String(tipoDoc) !== "99"){
-            
-  
-              journalEntryLines.push(
-                { AccountCode: expense.CategoryCode, Debit: expense.OriginalAmount.toString(), Credit: "0" , LineMemo: "FXR " + report['ReportNumber'] + " " +report['EmployeeName'] + "- " + expense.Note, ProjectCode: expense.ExtraFields.find(field => field.Name === "Centro de costo")?.Code})
+            if (groupCategory == "Doc. Sustentados"){
+          
+              let facturaProveedor: facturaProveedores[] = [];
+
+              const fechaContabilizacion = expense['ExtraFields'].find(field => field.Name === "Fecha de Contabilización")?.Value;
+              const docDateFinal = (fechaContabilizacion && fechaContabilizacion.trim() !== "") ? fechaContabilizacion : expense['IssueDate'];
+              const numDoc = expense['ExtraFields'].find(field => field.Name === "Número de Documento").Value;
+              const partes = numDoc.split('-');
+              const serie = partes[0];
+              const correlativo = Number(partes[1]).toString();
+
+              //La factura puede tener una o dos líneas, eso dependerá si el campo "Monto Total 2" viene vacío o no, para ello revisamos el valor y se decide cual arreglo envíar (el de una línea o el de dos líneas)
+
+              const total2 = expense['ExtraFields'].find(field => field.Name === "Monto Total 2").Value;
+
+              //Este sería con una linea
+          
+              if (total2=== "") {
+               facturaProveedor.push(
+                {
+                  sap: {
+                    DocType: expense['ExtraFields'].find(field => field.Name === "dDocument_Items").Code,
+                    DocDate: docDateFinal,
+                    TaxDate: expense['IssueDate'],
+                    Project: expense['ExtraFields'].find(field => field.Name === "Proyecto").Code,
+                    CardCode: expense['ExtraFields'].find(field => field.Name === "Código de Proveedor").Code+expense['ExtraFields'].find(field => field.Name === "Ruc de Proveedor").Value,//"PL20601430470",
+                    DocCurrency: expense['Currency'] = expense['Currency'] === 'PEN' ? 'SOL' : expense['Currency'],
+                    DocTotal: expense['Total'],
+                    Comments: expense['Note'],
+                    NumAtCard: expense['ExtraFields'].find(field => field.Name === "Tipo de Documento Sustentado").Code+serie+"-"+correlativo, 
+                    DocumentLines: [
+                      {
+                        ParentKey: serie+"-"+correlativo,
+                        LineNum: "0",
+                        ItemCode: expense['CategoryCode'],
+                        ItemDescription: expense['Note'],
+                        PriceAfterVAT: expense['ExtraFields'].find(field => field.Name === "Monto Total 1").Value,
+                        TaxOnly: expense['ExtraFields'].find(field => field.Name === "TaxOnly").Code,
+                        TaxCode: expense['ExtraFields'].find(field => field.Name === "Tipo de Impuesto 1").Code,
+                        TaxType: expense['ExtraFields'].find(field => field.Name === "TaxType").Code,
+                        FreeText: expense['Note'],
+                        MeasureUnit: expense['ExtraFields'].find(field => field.Name === "Servicio/Producto").Code,
+                        TaxLiable: expense['ExtraFields'].find(field => field.Name === "TaxLiable").Code,
+                        CostingCode: expense['ExtraFields'].find(field => field.Name === "CECO 1 - Modelo de Negocio").Code,
+                        ProjectCode: expense['ExtraFields'].find(field => field.Name === "Proyecto").Code,
+                        CostingCode2: expense['ExtraFields'].find(field => field.Name === "CECO 2 - Unidades").Code,
+                        CostingCode3: expense['ExtraFields'].find(field => field.Name === "CECO 3 - Área").Code,
+                        CostingCode4: expense['ExtraFields'].find(field => field.Name === "CECO 4 - Labores").Code,
+                        CostingCode5: expense['ExtraFields'].find(field => field.Name === "CECO 5 - Equipos").Code,
+                        U_BPP_CTAD: expense['CategoryGroupCode'],
+                        U_tipoOpT12: expense['ExtraFields'].find(field => field.Name === "U_tipoOpT12").Code,
+                        U_BPP_OPER: expense['ExtraFields'].find(field => field.Name === "Operación Exonerada o Inafecta 1").Code,
+                        U_CL_PRE_CUENTA: expense['ExtraFields'].find(field => field.Name === "Partida Presupuestaria").Code,
+                        WarehouseCode: expense['ExtraFields'].find(field => field.Name === "WarehouseCode").Code,
+                        WTLiable: expense['ExtraFields'].find(field => field.Name === "WtLiable").Code
+                      }
+                    ],
+                    U_BPP_MDTD: expense['ExtraFields'].find(field => field.Name === "Tipo de Documento Sustentado").Code,
+                    U_BPV_SERI: serie+"-"+expense['ExtraFields'].find(field => field.Name === "Tipo de Documento Sustentado").Code,      
+                    U_BPV_NCON2: correlativo, 
+                    U_BPP_MDSD: serie,      
+                    U_BPP_MDCD: correlativo,
+                    U_VS_AFEDET: expense['ExtraFields'].find(field => field.Name === "U_VS_AFEDET").Code,
+                    U_NUMCC: report['FundId'],
+                    U_INFORME: report['ReportNumber']
+                   
+                  }})
+
+              }
+
+              else {
+
+                //Este sería con dos lineas
+
+               facturaProveedor.push(
+                {
+                  sap: {
+                    DocType: expense['ExtraFields'].find(field => field.Name === "dDocument_Items").Code,
+                    DocDate: docDateFinal,
+                    TaxDate: expense['IssueDate'],
+                    Project: expense['ExtraFields'].find(field => field.Name === "Proyecto").Code,
+                    CardCode: expense['ExtraFields'].find(field => field.Name === "Código de Proveedor").Code+expense['ExtraFields'].find(field => field.Name === "Ruc de Proveedor").Value,//"PL20601430470",
+                    DocCurrency: expense['Currency'] = expense['Currency'] === 'PEN' ? 'SOL' : expense['Currency'],
+                    DocTotal: expense['Total'],
+                    Comments: expense['Note'],
+                    NumAtCard: expense['ExtraFields'].find(field => field.Name === "Tipo de Documento Sustentado").Code+serie+"-"+correlativo, 
+                    DocumentLines: [
+                      
+                      {
+                        ParentKey: expense['ExtraFields'].find(field => field.Name === "Número de Documento").Value,
+                        LineNum: "0",
+                        ItemCode: expense['CategoryCode'],
+                        ItemDescription: expense['Note'],
+                        PriceAfterVAT: expense['ExtraFields'].find(field => field.Name === "Monto Total 1").Value,
+                        TaxOnly: expense['ExtraFields'].find(field => field.Name === "TaxOnly").Code,
+                        TaxCode: expense['ExtraFields'].find(field => field.Name === "Tipo de Impuesto 1").Code,
+                        TaxType: expense['ExtraFields'].find(field => field.Name === "TaxType").Code,
+                        FreeText: expense['Note'],
+                        MeasureUnit: expense['ExtraFields'].find(field => field.Name === "Servicio/Producto").Code,
+                        TaxLiable: expense['ExtraFields'].find(field => field.Name === "TaxLiable").Code,
+                        CostingCode: expense['ExtraFields'].find(field => field.Name === "CECO 1 - Modelo de Negocio").Code,
+                        ProjectCode: expense['ExtraFields'].find(field => field.Name === "Proyecto").Code,
+                        CostingCode2: expense['ExtraFields'].find(field => field.Name === "CECO 2 - Unidades").Code,
+                        CostingCode3: expense['ExtraFields'].find(field => field.Name === "CECO 3 - Área").Code,
+                        CostingCode4: expense['ExtraFields'].find(field => field.Name === "CECO 4 - Labores").Code,
+                        CostingCode5: expense['ExtraFields'].find(field => field.Name === "CECO 5 - Equipos").Code,
+                        U_BPP_CTAD: expense['CategoryGroupCode'],
+                        U_tipoOpT12: expense['ExtraFields'].find(field => field.Name === "U_tipoOpT12").Code,
+                        U_BPP_OPER: expense['ExtraFields'].find(field => field.Name === "Operación Exonerada o Inafecta 1").Code,
+                        U_CL_PRE_CUENTA: expense['ExtraFields'].find(field => field.Name === "Partida Presupuestaria").Code,
+                        WarehouseCode: expense['ExtraFields'].find(field => field.Name === "WarehouseCode").Code,
+                        WTLiable: expense['ExtraFields'].find(field => field.Name === "WtLiable").Code
+                      },
+                      {
+                        ParentKey: expense['ExtraFields'].find(field => field.Name === "Número de Documento").Value,
+                        LineNum: "1",
+                        ItemCode: expense['CategoryCode'],
+                        ItemDescription: expense['Note'],
+                        PriceAfterVAT: expense['ExtraFields'].find(field => field.Name === "Monto Total 2").Value,
+                        TaxOnly: expense['ExtraFields'].find(field => field.Name === "TaxOnly").Code,
+                        TaxCode: expense['ExtraFields'].find(field => field.Name === "Tipo de Impuesto 2").Code,
+                        TaxType: expense['ExtraFields'].find(field => field.Name === "TaxType").Code,
+                        FreeText: expense['Note'],
+                        MeasureUnit: expense['ExtraFields'].find(field => field.Name === "Servicio/Producto").Code,
+                        TaxLiable: expense['ExtraFields'].find(field => field.Name === "TaxLiable").Code,
+                        CostingCode: expense['ExtraFields'].find(field => field.Name === "CECO 1 - Modelo de Negocio").Code,
+                        ProjectCode: expense['ExtraFields'].find(field => field.Name === "Proyecto").Code,
+                        CostingCode2: expense['ExtraFields'].find(field => field.Name === "CECO 2 - Unidades").Code,
+                        CostingCode3: expense['ExtraFields'].find(field => field.Name === "CECO 3 - Área").Code,
+                        CostingCode4: expense['ExtraFields'].find(field => field.Name === "CECO 4 - Labores").Code,
+                        CostingCode5: expense['ExtraFields'].find(field => field.Name === "CECO 5 - Equipos").Code,
+                        U_BPP_CTAD: expense['CategoryGroupCode'],
+                        U_tipoOpT12: expense['ExtraFields'].find(field => field.Name === "U_tipoOpT12").Code,
+                        U_BPP_OPER: expense['ExtraFields'].find(field => field.Name === "Operación Exonerada o Inafecta 2").Code,
+                        U_CL_PRE_CUENTA: expense['ExtraFields'].find(field => field.Name === "Partida Presupuestaria").Code,
+                        WarehouseCode: expense['ExtraFields'].find(field => field.Name === "WarehouseCode").Code,
+                        WTLiable: expense['ExtraFields'].find(field => field.Name === "WtLiable").Code
+                      }
+                    ],
+                    U_BPP_MDTD: expense['ExtraFields'].find(field => field.Name === "Tipo de Documento Sustentado").Code,
+                    U_BPV_SERI: serie+"-"+expense['ExtraFields'].find(field => field.Name === "Tipo de Documento Sustentado").Code,      
+                    U_BPV_NCON2: correlativo, 
+                    U_BPP_MDSD: serie,      
+                    U_BPP_MDCD: correlativo,
+                    U_VS_AFEDET: expense['ExtraFields'].find(field => field.Name === "U_VS_AFEDET").Code,
+                    U_NUMCC: report['FundId'],
+                    U_INFORME: report['ReportNumber']
+                   
+                  }})
+                }
+
+                          let factura = facturaProveedor[0]
+
+                          await this.konvexService.createInvoices(factura)
   
             }
 
-            //Si el tipo de documento es una boleta de honorarios o una factura entonces el asiento se irá a la cuenta contable del proveedor (ShortName: rutLimpio)
+            //Si el grupo de la categoría es documento no sustenado, entonces creamos en SAP un "pagos efectuados" 
 
-            if (String(tipoDoc) === "33" || String(tipoDoc) === "99"){
+            if (groupCategory == "Doc. NO Sustentado"){
+      
+              let pagoEfectuadoEntry: pagoEfectuadoEntry[] = []
+
+              const fechaContabilizacion = expense['ExtraFields'].find(field => field.Name === "Fecha de Contabilización")?.Value;
+              const docDateFinal = (fechaContabilizacion && fechaContabilizacion.trim() !== "") ? fechaContabilizacion : expense['IssueDate'];
             
-            var rutProveedor = await expense.ExtraFields.find(field => field.Name === "RUT proveedor")?.Value || null
-            console.log("Rut: " + rutProveedor)
+            
+  
+              pagoEfectuadoEntry.push(
 
-            var rutLimpio = await this.formatRut(rutProveedor)
+                {
+                  sap: {
+                    DocType: expense['ExtraFields'].find(field => field.Name === "DocType").Code,
+                    DocDate: docDateFinal,
+                    CardName: report['ExtraFields'].find(field => field.Name === "Empleado").Value,
+                    DocCurrency: expense['Currency'] = expense['Currency'] === 'PEN' ? 'SOL' : expense['Currency'],
+                    CashAccount: report['ExtraFields'].find(field => field.Name === "Cuenta Contable de Caja Chica").Code,
+                    TransferDate: expense['IssueDate'],
+                    CashSum: expense['Total'],
+                    Remarks: expense['Note'],
+                    JournalRemarks: report['ExtraFields'].find(field => field.Name === "Empleado").Value,
+                    TaxDate: expense['IssueDate'],
+                    ProjectCode: expense['ExtraFields'].find(field => field.Name === "Proyecto").Code,
+                    U_BPP_EFEC: report['ExtraFields'].find(field => field.Name === "U_BPP_EFECT").Code,
+                    U_VS_PAGFAC: report['ExtraFields'].find(field => field.Name === "U_VS_PAGFAC").Code,
+                    U_CLASEOP: report['ExtraFields'].find(field => field.Name === "U_CLASEOP_GASTO_CC").Code,
+                    U_NROOP: report['FundId'],
+                    U_NRODOCOP: expense['ExtraFields'].find(field => field.Name === "Número de Documento").Value,
+                    U_INFORME: report['ReportNumber'],
+                    PaymentAccounts: [
+                      {
+                        AccountCode: expense['CategoryCode'],
+                        SumPaid: expense['Total'],
+                        Decription: expense['Note'],
+                        ProjectCode: expense['ExtraFields'].find(field => field.Name === "Proyecto").Code,
+                        ProfitCenter: expense['ExtraFields'].find(field => field.Name === "CECO 1 - Modelo de Negocio").Code,
+                        ProfitCenter2: expense['ExtraFields'].find(field => field.Name === "CECO 2 - Unidades").Code,
+                        ProfitCenter3: expense['ExtraFields'].find(field => field.Name === "CECO 3 - Área").Code,
+                        ProfitCenter4: expense['ExtraFields'].find(field => field.Name === "CECO 4 - Labores").Code,
+                        ProfitCenter5: expense['ExtraFields'].find(field => field.Name === "CECO 5 - Equipos").Code,
+                        U_BPP_CTAD: expense['CategoryCode'],
+                        U_BPP_IDEMP: report['ExtraFields'].find(field => field.Name === "Empleado").Code,
+                        U_NROER: report['FundId'],
+                        U_NRODOCER: report['FundId']
+                
+                      }
+                    ]
+                         }
+ });
+   
+            let pago = pagoEfectuadoEntry[0]
 
-            console.log(rutLimpio)
-
-              journalEntryLines.push(
-                { ShortName: rutLimpio, Debit: expense.OriginalAmount.toString(), Credit: "0" , LineMemo: "FXR "+ report['ReportNumber'] + " "+ report['EmployeeName'] + "- " + expense.Note, ProjectCode: expense.ExtraFields.find(field => field.Name === "Centro de costo")?.Code});
+            await this.konvexService.createPayments(pago)
   
             }
+
         }
 
 
-        await new Promise(resolve => setTimeout(resolve, 10000))
-        console.log("Estas son las Entrylines que se van a crear")
-        console.log(journalEntryLines)
-      
-      //Finalizado el arreglo de los asiento los envio y espero la respuesta para marcar el informe como integrado
-        
-        await this.konvexService.createEntry(reportId, comentarioAsientos, journalEntryLines,ReportProjectCode,folio,'1')
-
-        await new Promise(resolve => setTimeout(resolve, 20000))
 
       
-      //Si en el informe el campo "Contabilizar documentos" es si entonces se preparan las entradas diarías para la contabilización de las facturas y boletas de honorarios cuando vienen asociadas al gasto. 
-      // También se va creando el asiento de las facturas y boletas.
-
-      if (configCont === 'si'){
-        
-        let gastos = expenses['Expenses'];
-
-        await this.SendDocuments(gastos, report, rutLimpio);
-
-      }
- 
-     
-
   return 'Sincronización finalizada' ;
 
   //Si hay un error se captura para dejar el log en el historial del informe
     } catch (error:any){
 
       const errorMessage = error instanceof Error ? error.message : String(error);
-      console.log("hola, ocurrió un error en la integración " + errorMessage )
-      console.log("antes de enviar el mensaje");
-      const op = await this.setIntegrationMessage(reportId, "Ocurrió un error en la integración, revisa que todos los datos en tus gastos se encuentren correctos", "Error al integrar")
-      console.log("después de enviar el mensaje", op);
       return error
 
     };
+
+
+}
+
+async entregaRendir(dateSince: Date, reportId: string) {
+    try{
+
+    let informesConsultados: ExpenseReport[] = await this.findAll(dateSince, reportId)
+    var report = informesConsultados;
+
+    //Iteramos los gastos del informe ya que según el grupo de la categoría se decide el envío a SAP
+    //en la entrega a rendir se contabilizan devoluciones (Devolución), doc sustentados y doc no sustentados
+    //Si es una devolución se envía un pago recibido
+    //Si es una doc sustentado se envía una factura proveedores
+    //Si es un doc no sustentado se envía un pago efectuado
+
+
+    var expenses = await this.findExpenses(dateSince, report['Id']);
+
+  
+
+    for (var expense of expenses['Expenses']) {
+       
+            await new Promise(resolve => setTimeout(resolve, 20000))
+
+            //Busca la categoría del gasto para obtener el grupo
+            //con el grupo se decide la forma en como se creará el asiento en SAP
+
+            var groupCategory = await expense.CategoryGroup;
+        
+            //Si el grupo de la categoría es devolución entonces creamos en SAP un "Pago recibido"
+
+            if (groupCategory == "Devolución"){
+
+            
+              let devolucionEntry: devolucionEntry[] = [];
+
+              const fechaContabilizacion = expense['ExtraFields'].find(field => field.Name === "Fecha de Contabilización")?.Value;
+              const docDateFinal = (fechaContabilizacion && fechaContabilizacion.trim() !== "") ? fechaContabilizacion : expense['IssueDate'];
+
+              devolucionEntry.push(
+                {
+                  sap: {
+                  DocNum: expense['ExtraFields'].find(field => field.Name === "Número de Documento").Value,
+                  DocType: expense['ExtraFields'].find(field => field.Name === "DocType").Value,
+                  DocDate: docDateFinal,
+                  DocCurrency: expense['Currency'] = expense['Currency'] === 'PEN' ? 'SOL' : expense['Currency'],
+                  TransferAccount: expense['ExtraFields'].find(field => field.Name === "Cuenta Bancaria de Devolución").Code,
+                  TransferSum: expense['Total'],
+                  TransferReference: expense['ExtraFields'].find(field => field.Name === "Número de Documento").Value,
+                  TransferDate: expense['IssueDate'],
+                  Remarks: expense['Note'],
+                  JournalRemarks: expense['Note'],
+                  TaxDate: expense['IssueDate'],
+                  ProjectCode: expense['ExtraFields'].find(field => field.Name === "Proyecto").Code,
+                  DueDate: expense['IssueDate'],
+                  U_BPP_TRAN: report['ExtraFields'].find(field => field.Name === "U_BPP_TRAN").Code,
+                  U_VS_PAGFAC: report['ExtraFields'].find(field => field.Name === "U_VS_PAGFAC").Code,
+                  U_CLASEOP: report['ExtraFields'].find(field => field.Name === "U_CLASEOP_DEV").Code,
+                  U_NROOP: report['FundId'],
+                  U_NRODOCOP: report['FundId'],
+                  U_INFORME: report['ReportNumber'],
+                  PaymentAccounts: [
+                    {
+                      LineNum: "0",
+                      AccountCode: expense['ExtraFields'].find(field => field.Name === "Cuenta Contable de Rendición").Code,
+                      SumPaid: expense['Total'],
+                      Decription: expense['Note'],
+                      ProjectCode: expense['ExtraFields'].find(field => field.Name === "Proyecto").Code,
+                      ProfitCenter: expense['ExtraFields'].find(field => field.Name === "CECO 1 - Modelo de Negocio").Code,
+                      ProfitCenter2: expense['ExtraFields'].find(field => field.Name === "CECO 2 - Unidades").Code,
+                      ProfitCenter3: expense['ExtraFields'].find(field => field.Name === "CECO 3 - Área").Code,
+                      ProfitCenter4: expense['ExtraFields'].find(field => field.Name === "CECO 4 - Labores").Code,
+                      ProfitCenter5: expense['ExtraFields'].find(field => field.Name === "CECO 5 - Equipos").Code,
+                      U_BPP_IDEMP: report['ExtraFields'].find(field => field.Name === "Empleado").Code,
+                      U_NROER: report['FundId'],
+                      U_NRODOCER: report['FundId'],
+                      
+                    }
+                  ]
+                }
+              }
+              )
+
+        
+              let devoluciones = devolucionEntry[0].sap
+
+              await this.konvexService.createInPayments(devoluciones)
+  
+            }
+
+            //Si el grupo de la categoría es documento sustenado, entonces creamos en SAP un "factura de proveedores" 
+
+            if (groupCategory == "Doc. Sustentados"){
+             
+
+              let facturaProveedor: facturaProveedores[] = [];
+ 
+              const fechaContabilizacion = expense['ExtraFields'].find(field => field.Name === "Fecha de Contabilización")?.Value;
+              const docDateFinal = (fechaContabilizacion && fechaContabilizacion.trim() !== "") ? fechaContabilizacion : expense['IssueDate'];
+              const numDoc = expense['ExtraFields'].find(field => field.Name === "Número de Documento").Value;
+              const partes = numDoc.split('-');
+              const serie = partes[0];
+              const correlativo = Number(partes[1]).toString();
+              const total2 = expense['ExtraFields'].find(field => field.Name === "Monto Total 2").Value;
+         
+
+              if (total2=== "") {
+               facturaProveedor.push(
+                {
+                  sap: {
+                    DocType: expense['ExtraFields'].find(field => field.Name === "dDocument_Items").Code,
+                    DocDate: docDateFinal,
+                    TaxDate: expense['IssueDate'],
+                    Project: expense['ExtraFields'].find(field => field.Name === "Proyecto").Code,
+                    CardCode: expense['ExtraFields'].find(field => field.Name === "Código de Proveedor").Code+expense['ExtraFields'].find(field => field.Name === "Ruc de Proveedor").Value,//"PL20601430470",
+                    DocCurrency: expense['Currency'] = expense['Currency'] === 'PEN' ? 'SOL' : expense['Currency'],
+                    DocTotal: expense['Total'],
+                    Comments: expense['Note'],
+                    NumAtCard: expense['ExtraFields'].find(field => field.Name === "Tipo de Documento Sustentado").Code+serie+"-"+correlativo, 
+                    DocumentLines: [
+                      {
+                        ParentKey: serie+"-"+correlativo,
+                        LineNum: "0",
+                        ItemCode: expense['CategoryCode'],
+                        ItemDescription: expense['Note'],
+                        PriceAfterVAT: expense['ExtraFields'].find(field => field.Name === "Monto Total 1").Value,
+                        TaxOnly: expense['ExtraFields'].find(field => field.Name === "TaxOnly").Code,
+                        TaxCode: expense['ExtraFields'].find(field => field.Name === "Tipo de Impuesto 1").Code,
+                        TaxType: expense['ExtraFields'].find(field => field.Name === "TaxType").Code,
+                        FreeText: expense['Note'],
+                        MeasureUnit: expense['ExtraFields'].find(field => field.Name === "Servicio/Producto").Code,
+                        TaxLiable: expense['ExtraFields'].find(field => field.Name === "TaxLiable").Code,
+                        CostingCode: expense['ExtraFields'].find(field => field.Name === "CECO 1 - Modelo de Negocio").Code,
+                        ProjectCode: expense['ExtraFields'].find(field => field.Name === "Proyecto").Code,
+                        CostingCode2: expense['ExtraFields'].find(field => field.Name === "CECO 2 - Unidades").Code,
+                        CostingCode3: expense['ExtraFields'].find(field => field.Name === "CECO 3 - Área").Code,
+                        CostingCode4: expense['ExtraFields'].find(field => field.Name === "CECO 4 - Labores").Code,
+                        CostingCode5: expense['ExtraFields'].find(field => field.Name === "CECO 5 - Equipos").Code,
+                        U_BPP_CTAD: expense['CategoryGroupCode'],
+                        U_tipoOpT12: expense['ExtraFields'].find(field => field.Name === "U_tipoOpT12").Code,
+                        U_BPP_OPER: expense['ExtraFields'].find(field => field.Name === "Operación Exonerada o Inafecta 1").Code,
+                        U_CL_PRE_CUENTA: expense['ExtraFields'].find(field => field.Name === "Partida Presupuestaria").Code,
+                        WarehouseCode: expense['ExtraFields'].find(field => field.Name === "WarehouseCode").Code,
+                        WTLiable: expense['ExtraFields'].find(field => field.Name === "WtLiable").Code
+                      }
+                    ],
+                    U_BPP_MDTD: expense['ExtraFields'].find(field => field.Name === "Tipo de Documento Sustentado").Code,
+                    U_BPV_SERI: serie+"-"+expense['ExtraFields'].find(field => field.Name === "Tipo de Documento Sustentado").Code,      
+                    U_BPV_NCON2: correlativo, 
+                    U_BPP_MDSD: serie,      
+                    U_BPP_MDCD: correlativo,
+                    U_VS_AFEDET: expense['ExtraFields'].find(field => field.Name === "U_VS_AFEDET").Code,
+                    U_NUMER: report['FundId'],
+                    U_INFORME: report['ReportNumber']
+                   
+                  }})
+
+              }
+
+              else {
+
+               facturaProveedor.push(
+                {
+                  sap: {
+                    DocType: expense['ExtraFields'].find(field => field.Name === "dDocument_Items").Code,
+                    DocDate: docDateFinal,
+                    TaxDate: expense['IssueDate'],
+                    Project: expense['ExtraFields'].find(field => field.Name === "Proyecto").Code,
+                    CardCode: expense['ExtraFields'].find(field => field.Name === "Código de Proveedor").Code+expense['ExtraFields'].find(field => field.Name === "Ruc de Proveedor").Value,
+                    DocCurrency: expense['Currency'] = expense['Currency'] === 'PEN' ? 'SOL' : expense['Currency'],
+                    DocTotal: expense['Total'],
+                    Comments: expense['Note'],
+                    NumAtCard: expense['ExtraFields'].find(field => field.Name === "Tipo de Documento Sustentado").Code+serie+"-"+correlativo, 
+                    DocumentLines: [
+                   
+                      {
+                        ParentKey: expense['ExtraFields'].find(field => field.Name === "Número de Documento").Value,
+                        LineNum: "0",
+                        ItemCode: expense['CategoryCode'],
+                        ItemDescription: expense['Note'],
+                        PriceAfterVAT: expense['ExtraFields'].find(field => field.Name === "Monto Total 1").Value,
+                        TaxOnly: expense['ExtraFields'].find(field => field.Name === "TaxOnly").Code,
+                        TaxCode: expense['ExtraFields'].find(field => field.Name === "Tipo de Impuesto 1").Code,
+                        TaxType: expense['ExtraFields'].find(field => field.Name === "TaxType").Code,
+                        FreeText: expense['Note'],
+                        MeasureUnit: expense['ExtraFields'].find(field => field.Name === "Servicio/Producto").Code,
+                        TaxLiable: expense['ExtraFields'].find(field => field.Name === "TaxLiable").Code,
+                        CostingCode: expense['ExtraFields'].find(field => field.Name === "CECO 1 - Modelo de Negocio").Code,
+                        ProjectCode: expense['ExtraFields'].find(field => field.Name === "Proyecto").Code,
+                        CostingCode2: expense['ExtraFields'].find(field => field.Name === "CECO 2 - Unidades").Code,
+                        CostingCode3: expense['ExtraFields'].find(field => field.Name === "CECO 3 - Área").Code,
+                        CostingCode4: expense['ExtraFields'].find(field => field.Name === "CECO 4 - Labores").Code,
+                        CostingCode5: expense['ExtraFields'].find(field => field.Name === "CECO 5 - Equipos").Code,
+                        U_BPP_CTAD: expense['CategoryGroupCode'],
+                        U_tipoOpT12: expense['ExtraFields'].find(field => field.Name === "U_tipoOpT12").Code,
+                        U_BPP_OPER: expense['ExtraFields'].find(field => field.Name === "Operación Exonerada o Inafecta 1").Code,
+                        U_CL_PRE_CUENTA: expense['ExtraFields'].find(field => field.Name === "Partida Presupuestaria").Code,
+                        WarehouseCode: expense['ExtraFields'].find(field => field.Name === "WarehouseCode").Code,
+                        WTLiable: expense['ExtraFields'].find(field => field.Name === "WtLiable").Code
+                      },
+                      {
+                        ParentKey: expense['ExtraFields'].find(field => field.Name === "Número de Documento").Value,
+                        LineNum: "1",
+                        ItemCode: expense['CategoryCode'],
+                        ItemDescription: expense['Note'],
+                        PriceAfterVAT: expense['ExtraFields'].find(field => field.Name === "Monto Total 2").Value,
+                        TaxOnly: expense['ExtraFields'].find(field => field.Name === "TaxOnly").Code,
+                        TaxCode: expense['ExtraFields'].find(field => field.Name === "Tipo de Impuesto 2").Code,
+                        TaxType: expense['ExtraFields'].find(field => field.Name === "TaxType").Code,
+                        FreeText: expense['Note'],
+                        MeasureUnit: expense['ExtraFields'].find(field => field.Name === "Servicio/Producto").Code,
+                        TaxLiable: expense['ExtraFields'].find(field => field.Name === "TaxLiable").Code,
+                        CostingCode: expense['ExtraFields'].find(field => field.Name === "CECO 1 - Modelo de Negocio").Code,
+                        ProjectCode: expense['ExtraFields'].find(field => field.Name === "Proyecto").Code,
+                        CostingCode2: expense['ExtraFields'].find(field => field.Name === "CECO 2 - Unidades").Code,
+                        CostingCode3: expense['ExtraFields'].find(field => field.Name === "CECO 3 - Área").Code,
+                        CostingCode4: expense['ExtraFields'].find(field => field.Name === "CECO 4 - Labores").Code,
+                        CostingCode5: expense['ExtraFields'].find(field => field.Name === "CECO 5 - Equipos").Code,
+                        U_BPP_CTAD: expense['CategoryGroupCode'],
+                        U_tipoOpT12: expense['ExtraFields'].find(field => field.Name === "U_tipoOpT12").Code,
+                        U_BPP_OPER: expense['ExtraFields'].find(field => field.Name === "Operación Exonerada o Inafecta 2").Code,
+                        U_CL_PRE_CUENTA: expense['ExtraFields'].find(field => field.Name === "Partida Presupuestaria").Code,
+                        WarehouseCode: expense['ExtraFields'].find(field => field.Name === "WarehouseCode").Code,
+                        WTLiable: expense['ExtraFields'].find(field => field.Name === "WtLiable").Code
+                      }
+                    ],
+                    U_BPP_MDTD: expense['ExtraFields'].find(field => field.Name === "Tipo de Documento Sustentado").Code,
+                    U_BPV_SERI: serie+"-"+expense['ExtraFields'].find(field => field.Name === "Tipo de Documento Sustentado").Code,      
+                    U_BPV_NCON2: correlativo, 
+                    U_BPP_MDSD: serie,      
+                    U_BPP_MDCD: correlativo,
+                    U_VS_AFEDET: expense['ExtraFields'].find(field => field.Name === "U_VS_AFEDET").Code,
+                    U_NUMER: report['FundId'],
+                    U_INFORME: report['ReportNumber']
+                   
+                  }})
+                }
+
+
+      
+                          let factura = facturaProveedor[0]
+
+                          await this.konvexService.createInvoices(factura)
+
+  
+            }
+
+            //Si el grupo de la categoría es documento no sustenado, entonces creamos en SAP un "pagos efectuados" 
+
+            if (groupCategory == "Doc. NO Sustentado"){
+          
+              let pagoEfectuadoEntry: pagoEfectuadoEntry[] = []
+
+              const fechaContabilizacion = expense['ExtraFields'].find(field => field.Name === "Fecha de Contabilización")?.Value;
+              const docDateFinal = (fechaContabilizacion && fechaContabilizacion.trim() !== "") ? fechaContabilizacion : expense['IssueDate'];
+            
+            
+  
+              pagoEfectuadoEntry.push(
+
+                {
+                  sap: {
+                    DocType: expense['ExtraFields'].find(field => field.Name === "DocType").Code,
+                    DocDate: docDateFinal,
+                    CardName: report['ExtraFields'].find(field => field.Name === "Empleado").Value,
+                    DocCurrency: expense['Currency'] = expense['Currency'] === 'PEN' ? 'SOL' : expense['Currency'],
+                    CashAccount: report['ExtraFields'].find(field => field.Name === "Cuenta Contable de Rendición").Code,
+                    TransferDate: expense['IssueDate'],
+                    CashSum: expense['Total'],
+                    Remarks: expense['Note'],
+                    JournalRemarks: report['ExtraFields'].find(field => field.Name === "Empleado").Value,
+                    TaxDate: expense['IssueDate'],
+                    ProjectCode: expense['ExtraFields'].find(field => field.Name === "Proyecto").Code,
+                    U_BPP_EFEC: report['ExtraFields'].find(field => field.Name === "U_BPP_EFECT").Code,
+                    U_VS_PAGFAC: report['ExtraFields'].find(field => field.Name === "U_VS_PAGFAC").Code,
+                    U_CLASEOP: report['ExtraFields'].find(field => field.Name === "U_CLASEOP").Code,
+                    U_NROOP: report['FundId'],
+                    U_NRODOCOP: expense['ExtraFields'].find(field => field.Name === "Número de Documento").Value,
+                    U_INFORME: report['ReportNumber'],
+                    PaymentAccounts: [
+                      {
+                        AccountCode: expense['CategoryCode'],
+                        SumPaid: expense['Total'],
+                        Decription: expense['Note'],
+                        ProjectCode: expense['ExtraFields'].find(field => field.Name === "Proyecto").Code,
+                        ProfitCenter: expense['ExtraFields'].find(field => field.Name === "CECO 1 - Modelo de Negocio").Code,
+                        ProfitCenter2: expense['ExtraFields'].find(field => field.Name === "CECO 2 - Unidades").Code,
+                        ProfitCenter3: expense['ExtraFields'].find(field => field.Name === "CECO 3 - Área").Code,
+                        ProfitCenter4: expense['ExtraFields'].find(field => field.Name === "CECO 4 - Labores").Code,
+                        ProfitCenter5: expense['ExtraFields'].find(field => field.Name === "CECO 5 - Equipos").Code,
+                        U_BPP_CTAD: expense['CategoryCode'],
+                        U_BPP_IDEMP: report['ExtraFields'].find(field => field.Name === "Empleado").Code,
+                        U_NROER: report['FundId'],
+                        U_NRODOCER: report['FundId']
+                
+                      }
+                    ]
+                         }
+ });
+       
+            let pago = pagoEfectuadoEntry[0]
+
+            await this.konvexService.createPayments(pago)
+  
+            }
+
+        }
+
+
+
+      
+  return 'Sincronización finalizada' ;
+
+ 
+    } catch (error:any){
+
+      const errorMessage = error instanceof Error ? error.message : String(error);
+   
+      return error
+
+    };
+
+
 }
 
 //Esta función busca en rindegastos los reportes por id
@@ -149,9 +657,7 @@ export class RindegastosService {
     } catch (error: any) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       console.log("hola, ocurrió un error al obtener los informes en Rindegastos: " + errorMessage )
-      console.log("antes de enviar el mensaje");
-      const op = await this.setIntegrationMessage(reportId, "Ocurrió un error al intentar obtener los informes en Rindegastos", "Error al integrar")
-      console.log("después de enviar el mensaje", op);
+
       return error
     }
 
@@ -177,10 +683,7 @@ export class RindegastosService {
 
     }catch (error: any){
         const errorMessage = error instanceof Error ? error.message : String(error);
-        console.log("hola, ocurrió un error al intentar obtener los gastos del informe N° " + reportID + " " + errorMessage )
-        console.log("antes de enviar el mensaje");
-        const op = await this.setIntegrationMessage(reportID, "Ocurrió un error al intentar obtener los gastos del informe", "Error al integrar")
-        console.log("después de enviar el mensaje", op);
+
       return error
 
     }
@@ -188,156 +691,7 @@ export class RindegastosService {
 
 }
 
-//Esta función formate el rut del proveedor para formar la nomenclatura del socio de negocio en SAP
-async formatRut(rut: string){
-  try{
-
-      if (!rut || typeof rut !== 'string') return "rut invalido";
-       // Eliminar puntos y guiones
-       const limpio = rut.replace(/[.-]/g, '');
-       // Validar que quede solo una cadena numérica con dígito verificador (8-9 caracteres)
-      if (!/^\d{7,8}[0-9kK]$/.test(limpio)) return "rut invalido";
-
-      return `P${limpio.toUpperCase()}`;
-
-  }catch (error:any) {
-        const errorMessage = error instanceof Error ? error.message : String(error);
-        console.log("hola, ocurrió un error al formatear el rut del proveedor" + errorMessage )
-
-        return error
-  }
-
-
-}
-
-//Esta función marca al informe como integrado
-async setIntegrationStatus(id_informe: string, id_sap: string){
-  try{
-
-    const event = new Date();
-    var current_time = event.getHours()+":"+event.getMinutes()+":"+ event.getSeconds();
-    var integrationDateF = event.getFullYear()+"-"+(event.getMonth()+1)+"-"+event.getDate()+" "+current_time;
-
-    const config: AxiosRequestConfig = {
-
-      method: 'put',
-      maxBodyLength: Infinity,
-      url: 'https://api.rindegastos.com/v1/setExpenseReportIntegration',
-      headers: {
-
-        'Authorization': 'Bearer '+ process.env.RG_APIKEY,
-        'Content-Type': 'application/json',
-
-      },
-      data: {
-            Id: id_informe,
-            IntegrationStatus: 1,
-            IntegrationCode: id_sap,
-            IntegrationDate: integrationDateF
-      }
-
-    };
-    
-    const resp = await axios.request<ExpenseReport[]>(config)
-    return resp.data['data']
-  }catch (error:any){
-        const errorMessage = error instanceof Error ? error.message : String(error);
-
-         console.log("Ocurrió un error al actualizar el estado del informe " + errorMessage );
-         console.log("antes de enviar el mensaje");
-         const op = await this.setIntegrationMessage(id_informe, "Ocurrió un error al actualizar el estado del informe", "Error al integrar")
-         console.log("después de enviar el mensaje", op);
-    
-        return error
-  }
-
-}
-
-//Esta función deja el mensaje de integración en la bitacora, ya sea si se integró exitosamente o el mensaje de error
-async setIntegrationMessage(id_informe: string, message: string, status?: string){
-  try{
-
-    const config: AxiosRequestConfig = {
-
-      method: 'put',
-      maxBodyLength: Infinity,
-      url: 'https://api.rindegastos.com/v1/setExpenseReportCustomStatus',
-      headers: {
-
-        'Authorization': 'Bearer '+ process.env.RG_APIKEY,
-        'Content-Type': 'application/json',
-
-      },
-      data: {
-             Id: id_informe,
-             IdAdmin: process.env.RG_ADMINUSER, //este admin de usuario también puede cambiar por cliente
-             CustomStatus: status,
-             CustomMessage: message
-      }
-
-    };
-    
-    const resp = await axios.request<ExpenseReport[]>(config)
-    return resp.data
-
-  } catch (error:any){
-
-        const errorMessage = error instanceof Error ? error.message : String(error);
-        console.log("hola, ocurrió un error al intentar actualizar el estado del informe" + errorMessage )
-        return error
-  }
-}
-
-//Esta función crea los asientos de las facturas y boletas de honorarios si el cliente tiene la configuración habilitada
-async SendDocuments(gastos: Array <any>, report, rutLimpio: string ){
-
-for (var expense of gastos) {  
-
-  var tipoDoc = await expense.ExtraFields.find(field => field.Name === "Tipo de documento")?.Code;
-  var reportId = report['Id'];
-  var ReportProjectCode = report['ExtraFields'].find(field => field.Name === "Área")?.Code
-
-  let otherEntryLines: { AccountCode?: string; Debit: string; Credit: string; LineMemo: string, FCCurrency?: string, FCCredit?: string, FCDebit?: string, ProjectCode?: string, ShortName?: string, CostingCode?: string}[] = [];
-  otherEntryLines = [];
-
-            if (String(tipoDoc) === "33" || String(tipoDoc) === "99"){
-              var comentarioDocs = "FXR " + report['ReportNumber'] + " " + expense.Note + " " + expense.ExtraFields.find(field => field.Name === "Tipo de documento")?.Value + " " + expense.ExtraFields.find(field => field.Name === "Número de documento")?.Value
-              console.log("pasó este tipo de doc a other line entry"  + tipoDoc)
-              otherEntryLines.push(
-                { AccountCode: expense.CategoryCode, Debit: expense.Net.toString(), Credit: "0" , LineMemo: "FXR " + report['EmployeeName'] + "- " + expense.Note + " " + expense.ExtraFields.find(field => field.Name === "Número de documento")?.Value, CostingCode: expense.ExtraFields.find(field => field.Name === "Centro de costo")?.Code, ProjectCode: ReportProjectCode}, //una linea para el monto neto
-                { AccountCode: "10.108.001", Debit: expense.Tax.toString(), Credit: "0", LineMemo: "FXR " + report['EmployeeName'] + "- " + expense.Note + " "  + expense.ExtraFields.find(field => field.Name === "Número de documento")?.Value, CostingCode: expense.ExtraFields.find(field => field.Name === "Centro de costo")?.Code, ProjectCode: ReportProjectCode }, //una linea para el iva
-                { ShortName: rutLimpio, Debit: "0", Credit: expense.OriginalAmount.toString(), LineMemo: "FXR " + report['EmployeeName'] + "- " + expense.Note + " " + expense.ExtraFields.find(field => field.Name === "Número de documento")?.Value, CostingCode: expense.ExtraFields.find(field => field.Name === "Centro de costo")?.Code, ProjectCode: ReportProjectCode}) //una linea para el total
-
-
-                try {
-                  let fact = await this.konvexService.createEntry(reportId, comentarioDocs, otherEntryLines);
-                  console.log("Esto fue lo que resultó de crear un asiento de factura " + fact)
-                  
-                } catch (error: any) {
-                    
-                   let syncGasto = await this.setIntegrationMessage(reportId, "El informe y los gastos se contabilizaron sin problema, pero hubo un problema al crear el asiento adicional del documento "+ expense.ExtraFields.find(field => field.Name === "Número de documento")?.Value + " asociado al gasto, debe ser creado manualmente en SAP. Revisa que la cuenta contable u otros datos estén correctos. ", "Integrado con observaciones")
-
-                   return error
-
-                }
-  
-
-          }
-
-}
-
-return reportId
-}
 
 }
 
 
-//Pendientes
-//Agregar proyecto y cuentas asociadas (pedido a konvex) ok
-//OK: Crear socios de negocios con los nombres de syncore (pedido a konvex) ok
-//Replicar el servicio pero consultando los informes por id ok
-//marcar como integrado el informe ok
-// completar los datos de la cabecera: comentario, fecha de documento y proyecto ok
-// completar los datos de la cabecera cuando es una factura: referencia 1, comentario, fecha de documento, indicador, folio ok
-// Cuando se trae de varias facturas o boletas de honorarios, hacer que se registren por separado ok
-// Filtrar solo por gastos aprobados ok

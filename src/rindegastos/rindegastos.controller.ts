@@ -22,6 +22,16 @@ export class RindegastosController {
     return this.rindegastosService.arrangeEntries(dateSince, reportId);
   }
 
+  @Get('invoices')
+  createInvoice(    
+    @Query('dateSince') dateSince: Date, 
+    @Query('reportId') reportId: string
+  
+  ){
+    
+    return this.rindegastosService.arrangeEntries(dateSince, reportId)
+  }
+
 
 
 }
